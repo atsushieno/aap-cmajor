@@ -1,10 +1,9 @@
 # aap-cmajor: use Cmajor patches as AAP
 
-![Pro54](docs/screenshots/sshot-pro54.png)
-![808](docs/screenshots/sshot-808.png)
-<br />
-![TX81Z](docs/screenshots/sshot-tx81z.png)
-![DynamicEQ](docs/screenshots/sshot-dynamicEQ.png)
+| | |
+|-|-|
+| ![Pro54](docs/screenshots/sshot-pro54.png) | ![808](docs/screenshots/sshot-808.png) |
+| ![TX81Z](docs/screenshots/sshot-tx81z.png) | ![DynamicEQ](docs/screenshots/sshot-dynamicEQ.png) |
 
 It is an experimental Cmajor integration to AAP ecosystem.
 
