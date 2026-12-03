@@ -1,6 +1,10 @@
 # aap-cmajor: use Cmajor patches as AAP
 
-![screenshot](https://github.com/user-attachments/assets/77559f63-46b5-4b2c-bc28-ea4f1f836bb2)
+![Pro54](docs/screenshots/sshot-pro54.png)
+![808](docs/screenshots/sshot-808.png)
+<br />
+![TX81Z](docs/screenshots/sshot-tx81z.png)
+![DynamicEQ](docs/screenshots/sshot-dynamicEQ.png)
 
 It is an experimental Cmajor integration to AAP ecosystem.
 
