@@ -754,11 +754,11 @@ index 89d6059..67e8530 100644
  #elif CHOC_APPLE
  
 diff --git a/choc/gui/choc_WebView.h b/choc/gui/choc_WebView.h
-index fcfdf42..902396e 100644
+index 57e1ebf..74ac12a 100644
 --- a/choc/gui/choc_WebView.h
 +++ b/choc/gui/choc_WebView.h
-@@ -955,6 +955,177 @@ private:
-     static constexpr long WKUserScriptInjectionTimeAtDocumentStart = 0;
+@@ -1069,6 +1069,177 @@ private:
+     static constexpr long WKNavigationActionPolicyAllow = 1;
  };
  
 +//==============================================================================
@@ -935,7 +935,7 @@ index fcfdf42..902396e 100644
  //==============================================================================
  #elif CHOC_WINDOWS
  
-@@ -1987,7 +2158,7 @@ inline std::string WebView::getURIHome (const Options& options)
+@@ -2222,7 +2393,7 @@ inline std::string WebView::getURIHome (const Options& options)
          return options.customSchemeURI + "/";
      }
  
@@ -1389,10 +1389,10 @@ index 0000000..3948fb8
 +#endif // CHOC_ANDROID
 +#endif // CHOC_ANDROID_MAIN_THREAD_HEADER_INCLUDED
 diff --git a/choc/platform/choc_Execute.h b/choc/platform/choc_Execute.h
-index 707c009..fedbe39 100644
+index 57598af..9bb6d1b 100644
 --- a/choc/platform/choc_Execute.h
 +++ b/choc/platform/choc_Execute.h
-@@ -103,6 +103,14 @@ inline ProcessResult execute (std::string command, bool alsoReadStdErr)
+@@ -269,6 +269,14 @@ inline ProcessResult execute (std::string command, bool alsoReadStdErr)
  
      std::ostringstream result;
  
@@ -1407,10 +1407,10 @@ index 707c009..fedbe39 100644
      for (;;)
      {
          char buffer[1024];
-@@ -123,6 +131,11 @@ inline ProcessResult execute (std::string command, bool alsoReadStdErr)
-    #else
+@@ -285,6 +293,11 @@ inline ProcessResult execute (std::string command, bool alsoReadStdErr)
+     }
+ 
      auto status = ::pclose (handle);
-    #endif
 +
 +   #if defined (__clang__)
 +    #pragma clang diagnostic pop

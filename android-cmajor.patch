@@ -1,32 +1,5 @@
-diff --git a/include/cmajor/helpers/cmaj_Patch.h b/include/cmajor/helpers/cmaj_Patch.h
-index 5aad5a6..4cd4c52 100644
---- a/include/cmajor/helpers/cmaj_Patch.h
-+++ b/include/cmajor/helpers/cmaj_Patch.h
-@@ -783,15 +783,17 @@ struct Patch::PatchWorker  : public PatchView
-             context->initialise ([this] (const choc::value::ValueView& msg) { patch.handleClientMessage (*this, msg); },
-                                  [f = setErrorCallback] (const std::string& error) { f (error); });
- 
-+        // The queued requests are run outside the lock, as a worker may reply synchronously
-+        std::vector<std::function<void()>> queuedRequests;
-+
-         {
-             std::unique_lock<std::mutex> l (m);
--
--            for (size_t i = 0; i < queuedSendMessageRequests.size(); i++)
--                queuedSendMessageRequests[i]();
--
--            queuedSendMessageRequests.clear();
-+            queuedRequests.swap (queuedSendMessageRequests);
-             patchWorkerInitialised = true;
-         }
-+
-+        for (auto& request : queuedRequests)
-+            request();
-     }
- 
- private:
 diff --git a/include/cmajor/helpers/cmaj_PluginHelpers.h b/include/cmajor/helpers/cmaj_PluginHelpers.h
-index 6c281d0..696da9f 100644
+index a8b5045..8feceff 100644
 --- a/include/cmajor/helpers/cmaj_PluginHelpers.h
 +++ b/include/cmajor/helpers/cmaj_PluginHelpers.h
 @@ -27,6 +27,10 @@
@@ -79,7 +52,32 @@ index 6c281d0..696da9f 100644
    #else
      (void) parent;
      (void) child;
-@@ -195,6 +215,34 @@ inline bool setViewSize (void* view, uint32_t width, uint32_t height)
+@@ -194,6 +214,24 @@ inline bool removeFromParentView (void* view)
+     choc::objc::call<void> ((id) view, "removeFromSuperview");
+     CHOC_AUTORELEASE_END
+     return true;
++  #elif CHOC_ANDROID
++    // The parent ViewGroup holds a reference to its children, like on macOS
++    auto env = choc::android::getEnv();
++
++    if (env == nullptr || view == nullptr)
++        return false;
++
++    choc::android::LocalRef<jclass> viewClass (env->FindClass ("android/view/View"));
++    choc::android::LocalRef<jclass> viewGroupClass (env->FindClass ("android/view/ViewGroup"));
++    auto getParent = env->GetMethodID (viewClass, "getParent", "()Landroid/view/ViewParent;");
++    choc::android::LocalRef<jobject> parent (env->CallObjectMethod (static_cast<jobject> (view), getParent));
++
++    if (! parent || ! env->IsInstanceOf (parent, viewGroupClass))
++        return false;
++
++    auto removeView = env->GetMethodID (viewGroupClass, "removeView", "(Landroid/view/View;)V");
++    env->CallVoidMethod (parent, removeView, static_cast<jobject> (view));
++    return ! choc::android::checkAndClearException (*env);
+   #else
+     // On Windows, destroying a child window also removes it from its parent
+     (void) view;
+@@ -211,6 +249,34 @@ inline bool setViewSize (void* view, uint32_t width, uint32_t height)
      return true;
    #elif CHOC_WINDOWS
      return MoveWindow (static_cast<HWND> (view), 0, 0, static_cast<int> (width), static_cast<int> (height), true);
@@ -115,7 +113,7 @@ index 6c281d0..696da9f 100644
      (void) view;
      (void) width;
 diff --git a/modules/CMakeLists.txt b/modules/CMakeLists.txt
-index 8354289..2e05ce5 100644
+index 894ad28..7fcf9a3 100644
 --- a/modules/CMakeLists.txt
 +++ b/modules/CMakeLists.txt
 @@ -84,6 +84,8 @@ function (MAKE_CMAJ_LIBRARY)
@@ -127,7 +125,7 @@ index 8354289..2e05ce5 100644
          endif()
          set (LLVM_EXTRA_LIBS z)
      elseif (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
-@@ -441,6 +443,25 @@ function (MAKE_CMAJ_LIBRARY)
+@@ -444,6 +446,25 @@ function (MAKE_CMAJ_LIBRARY)
              ${CHOC_TARGET}
      )
  
@@ -154,14 +152,27 @@ index 8354289..2e05ce5 100644
          if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
              find_package(PkgConfig REQUIRED)
 diff --git a/modules/compiler/src/backends/LLVM/cmaj_LLVMGenerator.h b/modules/compiler/src/backends/LLVM/cmaj_LLVMGenerator.h
-index 209d734..fed2bf9 100644
+index e64333f..9520849 100644
 --- a/modules/compiler/src/backends/LLVM/cmaj_LLVMGenerator.h
 +++ b/modules/compiler/src/backends/LLVM/cmaj_LLVMGenerator.h
-@@ -312,6 +312,26 @@ struct LLVMCodeGenerator
+@@ -23,6 +23,12 @@
+ #include "../../validation/cmaj_ValidationUtilities.h"
+ #include "cmaj_LLVMDebugInfo.h"
+ 
++#if defined (__ANDROID__) && defined (__aarch64__)
++ #include <sys/auxv.h>
++ #include <asm/hwcap.h>
++ #include "llvm/Config/abi-breaking.h"
++#endif
++
+ namespace cmaj::llvm
+ {
+ 
+@@ -334,6 +340,67 @@ struct LLVMCodeGenerator
          }
      }
  
-+    static void fixHostTargetTriple ([[maybe_unused]] ::llvm::orc::JITTargetMachineBuilder& machineBuilder)
++    static void fixHostTargetMachine ([[maybe_unused]] ::llvm::orc::JITTargetMachineBuilder& machineBuilder)
 +    {
 +       #ifdef __ANDROID__
 +        // detectHost() takes its triple from LLVM_HOST_TRIPLE, which is baked in when LLVM
@@ -178,43 +189,84 @@ index 209d734..fed2bf9 100644
 +        #elif defined (__i386__)
 +         machineBuilder.getTargetTriple() = ::llvm::Triple ("i686-unknown-linux-android");
 +        #endif
++
++        #if defined (__aarch64__)
++         // detectHost() picks a CPU model from the core's MIDR (e.g. Arm C1-Pro -> "c1-pro"), and
++         // that model implies every feature of its architecture level (Armv9.3 includes FEAT_MOPS).
++         // The features it reads from /proc/cpuinfo are only ever added on top, never removed, so
++         // if the kernel hasn't enabled one of the implied features, LLVM still uses it. With MOPS,
++         // every inlined memset/memcpy becomes SETP/SETM/SETE or CPYFP/..., and the JIT-compiled
++         // patch dies with SIGILL (seen on Pixel 11, whose kernel doesn't report "mops").
++         // So turn off the features that codegen may use on its own unless the kernel has them.
++         struct HWCapFeature { const char* name; unsigned long hwcap2Bit; };
++
++         static constexpr HWCapFeature hwcap2Features[] =
++         {
++             { "mops",   HWCAP2_MOPS },
++             { "cssc",   HWCAP2_CSSC },
++             { "hbc",    HWCAP2_HBC },
++             { "rcpc3",  HWCAP2_LRCPC3 },
++             { "lse128", HWCAP2_LSE128 },
++             { "sve2p1", HWCAP2_SVE2P1 },
++         };
++
++         auto hwcap2 = ::getauxval (AT_HWCAP2);
++
++         for (auto& f : hwcap2Features)
++             if ((hwcap2 & f.hwcap2Bit) == 0)
++                 machineBuilder.getFeatures().AddFeature (f.name, false);
++
++         #if LLVM_ENABLE_ABI_BREAKING_CHECKS
++          // The prebuilt LLVM has assertions enabled, and the scheduling models of the Arm C1
++          // cores (new in LLVM 23) trip its internal consistency checks, aborting the whole app
++          // while JIT-compiling some patches (e.g. the 808 example on Pixel 11):
++          //  - C1-Ultra makes SVE compares a variant sched class, which the loop vectorizer's
++          //    cost model asserts against before LLVM 24 (llvm-project 0202727143).
++          //  - The C1 models claim CompleteModel = 1, so the machine scheduler's "incomplete
++          //    machine model" check fires for any instruction they don't cover (seen on C1-Premium).
++          // "generic" uses the Cortex-A510 model, which avoids both, and it's what LLVM 20 picked
++          // for these cores anyway. The features still come from /proc/cpuinfo, as above.
++          if (machineBuilder.getCPU().rfind ("c1-", 0) == 0)
++              machineBuilder.setCPU ("generic");
++         #endif
++        #endif
 +       #endif
 +    }
 +
      std::unique_ptr<::llvm::TargetMachine> getNativeTargetMachine() const
      {
          if (auto machineBuilder = ::llvm::orc::JITTargetMachineBuilder::detectHost())
-@@ -320,6 +340,8 @@ struct LLVMCodeGenerator
+@@ -341,6 +408,8 @@ struct LLVMCodeGenerator
+             auto& opts = machineBuilder->getOptions();
              opts.ExceptionModel = ::llvm::ExceptionHandling::None;
-             opts.setFPDenormalMode (::llvm::DenormalMode::getPositiveZero());
  
-+            fixHostTargetTriple (*machineBuilder);
++            fixHostTargetMachine (*machineBuilder);
 +
              machineBuilder->setCodeGenOptLevel (getCodeGenOptLevel (buildSettings.getOptimisationLevel()));
  
              if (auto tm = machineBuilder->createTargetMachine())
 diff --git a/modules/compiler/src/backends/LLVM/cmaj_LLVMPerformer.cpp b/modules/compiler/src/backends/LLVM/cmaj_LLVMPerformer.cpp
-index bdd0b4d..0e4b717 100644
+index 346b415..597e6c7 100644
 --- a/modules/compiler/src/backends/LLVM/cmaj_LLVMPerformer.cpp
 +++ b/modules/compiler/src/backends/LLVM/cmaj_LLVMPerformer.cpp
-@@ -190,6 +190,8 @@ struct LLJITHolder
+@@ -323,6 +323,8 @@ struct LLJITHolder
  
          if (auto machineBuilder = ::llvm::orc::JITTargetMachineBuilder::detectHost())
          {
-+            LLVMCodeGenerator::fixHostTargetTriple (*machineBuilder);
++            LLVMCodeGenerator::fixHostTargetMachine (*machineBuilder);
 +
              auto targetTriple = machineBuilder->getTargetTriple();
              auto& opts = machineBuilder->getOptions();
              opts.ExceptionModel = ::llvm::ExceptionHandling::None;
-@@ -846,6 +848,8 @@ std::string generateAssembler (const cmaj::ProgramInterface& p,
-             opts.ExceptionModel = ::llvm::ExceptionHandling::None;
-             opts.setFPDenormalMode (::llvm::DenormalMode::getPositiveZero());
+@@ -1035,6 +1037,8 @@ std::string generateAssembler (const cmaj::ProgramInterface& p,
+         if (! machineBuilder)
+             return "Failed to create target machine: " + toString (machineBuilder.takeError());
  
-+            LLVMCodeGenerator::fixHostTargetTriple (*machineBuilder);
++        LLVMCodeGenerator::fixHostTargetMachine (*machineBuilder);
 +
-             machineBuilder->setCodeGenOptLevel (LLVMCodeGenerator::getCodeGenOptLevel (buildSettings.getOptimisationLevel()));
+         auto& opts = machineBuilder->getOptions();
+         opts.ExceptionModel = ::llvm::ExceptionHandling::None;
  
-             if (auto t = machineBuilder->createTargetMachine())
 diff --git a/modules/plugin/CMakeLists.txt b/modules/plugin/CMakeLists.txt
 index 8e7a987..29323d4 100644
 --- a/modules/plugin/CMakeLists.txt
@@ -1915,7 +1967,7 @@ index 0000000..ad20281
 +        wrapper->detachEditor (generation);
 +}
 diff --git a/modules/plugin/include/clap/cmaj_CLAPPlugin.h b/modules/plugin/include/clap/cmaj_CLAPPlugin.h
-index 5b90517..ba2db17 100644
+index dae9f79..dc90811 100644
 --- a/modules/plugin/include/clap/cmaj_CLAPPlugin.h
 +++ b/modules/plugin/include/clap/cmaj_CLAPPlugin.h
 @@ -32,6 +32,11 @@
@@ -1930,7 +1982,7 @@ index 5b90517..ba2db17 100644
  #include <algorithm>
  #include <array>
  #include <atomic>
-@@ -1372,6 +1377,8 @@ inline bool Plugin::Impl::clapGui_isApiSupported (const char* api, bool floating
+@@ -1490,6 +1495,8 @@ inline bool Plugin::Impl::clapGui_isApiSupported (const char* api, bool floating
      return ! floating && std::string_view (api) == CLAP_WINDOW_API_COCOA;
    #elif CHOC_WINDOWS
      return ! floating && std::string_view (api) == CLAP_WINDOW_API_WIN32;
@@ -1939,7 +1991,7 @@ index 5b90517..ba2db17 100644
    #else
      (void) api;
      (void) floating;
-@@ -1391,6 +1398,11 @@ inline bool Plugin::Impl::clapGui_getPreferredApi (const char** api, bool* float
+@@ -1509,6 +1516,11 @@ inline bool Plugin::Impl::clapGui_getPreferredApi (const char** api, bool* float
      *api = CLAP_WINDOW_API_WIN32;
      *floating = false;
  
@@ -1951,7 +2003,7 @@ index 5b90517..ba2db17 100644
      return true;
    #else
      (void) api;
-@@ -1458,6 +1470,8 @@ inline bool Plugin::Impl::clapGui_setParent (const clap_window_t* window)
+@@ -1576,6 +1588,8 @@ inline bool Plugin::Impl::clapGui_setParent (const clap_window_t* window)
          return w->cocoa;
        #elif CHOC_WINDOWS
          return w->win32;
