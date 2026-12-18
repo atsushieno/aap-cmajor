@@ -323,10 +323,10 @@ index 0000000..7e475c1
 +)
 diff --git a/modules/plugin/include/aap/cmaj_AAPPlugin.cpp b/modules/plugin/include/aap/cmaj_AAPPlugin.cpp
 new file mode 100644
-index 0000000..ad20281
+index 0000000..985c9ce
 --- /dev/null
 +++ b/modules/plugin/include/aap/cmaj_AAPPlugin.cpp
-@@ -0,0 +1,1639 @@
+@@ -0,0 +1,1642 @@
 +//
 +//     ,ad888ba,                              88
 +//    d8"'    "8b
@@ -790,9 +790,9 @@ index 0000000..ad20281
 +
 +    // Audio thread: fills the plugin's output channels that the patch didn't write to
 +    // (a mono main output is copied to the other channels of the main bus).
-+    void completeOutput (aap_buffer_t* buffer, uint32_t numFrames)
++    void completeOutput (aap_buffer_t* buffer, uint32_t numFrames, int32_t numOutputBuses)
 +    {
-+        for (int32_t port = 0, n = buffer->get_bus_count (buffer, AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT); port < n; ++port)
++        for (int32_t port = 0; port < numOutputBuses; ++port)
 +        {
 +            auto count = static_cast<uint32_t> (buffer->get_audio_channel_count (buffer, AAP_PORT_DIRECTION_OUTPUT, port));
 +            auto channels = buffer->get_audio_channels (buffer, AAP_PORT_DIRECTION_OUTPUT, port);
@@ -1277,6 +1277,7 @@ index 0000000..ad20281
 +    AndroidAudioPluginHost* aapHost;
 +    std::atomic<bool> released { false };
 +    std::atomic<bool> hostActive { false };
++    std::atomic<int32_t> preparedOutputBusCount { 0 };
 +
 +    std::mutex processMutex;
 +    std::unique_ptr<LoadedPatch> current;
@@ -1428,7 +1429,9 @@ index 0000000..ad20281
 +//==============================================================================
 +void aapPrepare (AndroidAudioPlugin* plugin, int32_t sampleRate, aap_buffer_t* buffer)
 +{
-+    getWrapper (plugin).prepare (static_cast<double> (sampleRate), static_cast<uint32_t> (buffer->num_frames (buffer)));
++    auto& wrapper = getWrapper (plugin);
++    wrapper.preparedOutputBusCount = static_cast<int32_t> (wrapper.getBuses()[1].size());
++    wrapper.prepare (static_cast<double> (sampleRate), static_cast<uint32_t> (buffer->num_frames (buffer)));
 +}
 +
 +void aapActivate (AndroidAudioPlugin* plugin)
@@ -1651,9 +1654,9 @@ index 0000000..ad20281
 +    };
 +}
 +
-+inline void clearAudioOutputs (aap_buffer_t* buffer, uint32_t numFrames)
++inline void clearAudioOutputs (aap_buffer_t* buffer, uint32_t numFrames, int32_t numOutputBuses)
 +{
-+    for (int32_t bus = 0, n = buffer->get_bus_count (buffer, AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT); bus < n; ++bus)
++    for (int32_t bus = 0; bus < numOutputBuses; ++bus)
 +    {
 +        auto channels = buffer->get_audio_channels (buffer, AAP_PORT_DIRECTION_OUTPUT, bus);
 +
@@ -1675,7 +1678,7 @@ index 0000000..ad20281
 +
 +    if (patch == nullptr || ! patch->active || ! wrapper.hostActive || numFrames > patch->audioRouting.maxFrames)
 +    {
-+        clearAudioOutputs (buffer, numFrames);
++        clearAudioOutputs (buffer, numFrames, wrapper.preparedOutputBusCount);
 +        return;
 +    }
 +
@@ -1701,7 +1704,7 @@ index 0000000..ad20281
 +    };
 +
 +    patch->plugin->process (patch->plugin.get(), std::addressof (process));
-+    routing.completeOutput (buffer, numFrames);
++    routing.completeOutput (buffer, numFrames, wrapper.preparedOutputBusCount);
 +}
 +
 +void aapDeactivate (AndroidAudioPlugin* plugin)
