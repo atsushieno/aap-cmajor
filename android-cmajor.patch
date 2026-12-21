@@ -323,10 +323,10 @@ index 0000000..7e475c1
 +)
 diff --git a/modules/plugin/include/aap/cmaj_AAPPlugin.cpp b/modules/plugin/include/aap/cmaj_AAPPlugin.cpp
 new file mode 100644
-index 0000000..985c9ce
+index 0000000..a1d07f6
 --- /dev/null
 +++ b/modules/plugin/include/aap/cmaj_AAPPlugin.cpp
-@@ -0,0 +1,1642 @@
+@@ -0,0 +1,1694 @@
 +//
 +//     ,ad888ba,                              88
 +//    d8"'    "8b
@@ -372,6 +372,7 @@ index 0000000..985c9ce
 +#include <aap/ext/midi.h>
 +#include <aap/ext/state.h>
 +#include <aap/ext/buses.h>
++#include <aap/ext/offline-rendering.h>
 +#include <aap/ext/plugin-info.h>
 +#include <aap/core/host/plugin-host.h>
 +#include <android/asset_manager_jni.h>
@@ -437,6 +438,7 @@ index 0000000..985c9ce
 +    std::string name;
 +    uint32_t channelCount;
 +    std::string layout;
++    bool enabled = true;
 +
 +    bool operator== (const AudioBusInfo& other) const
 +    {
@@ -1041,8 +1043,8 @@ index 0000000..985c9ce
 +//
 +// Locking (always in this order): loadMutex serialises building patches, which can take
 +// seconds; patchMutex guards switching `current` and everything the UI reads, and is only
-+// held briefly; processMutex is held by process(), and the audio thread only ever try-locks
-+// it, outputting silence for the few blocks during which a patch is being switched.
++// held briefly; processMutex is held by process(), which in realtime only try-locks it,
++// outputting silence while a patch is being switched, and in offline mode waits for it.
 +struct Wrapper
 +{
 +    Wrapper (const PluginDescriptor& descriptorToUse, AndroidAudioPluginHost* hostToUse)
@@ -1065,6 +1067,25 @@ index 0000000..985c9ce
 +    {
 +        std::lock_guard<std::mutex> lock (busesMutex);
 +        return reportedBuses;
++    }
++
++    bool setBusEnabled (uint32_t busID, bool enabled)
++    {
++        std::lock_guard<std::mutex> lock (busesMutex);
++
++        for (auto& buses : reportedBuses)
++        {
++            for (size_t i = 1; i < buses.size(); ++i)
++            {
++                if (buses[i].id == busID)
++                {
++                    buses[i].enabled = enabled;
++                    return true;
++                }
++            }
++        }
++
++        return false;
 +    }
 +
 +    //==============================================================================
@@ -1277,6 +1298,7 @@ index 0000000..985c9ce
 +    AndroidAudioPluginHost* aapHost;
 +    std::atomic<bool> released { false };
 +    std::atomic<bool> hostActive { false };
++    std::atomic<bool> offline { false };
 +    std::atomic<int32_t> preparedOutputBusCount { 0 };
 +
 +    std::mutex processMutex;
@@ -1672,8 +1694,18 @@ index 0000000..985c9ce
 +
 +    beginMidiOutput (wrapper, buffer);
 +
-+    // Never wait for a patch switch to finish - output silence instead.
-+    std::unique_lock<std::mutex> lock (wrapper.processMutex, std::try_to_lock);
++    std::unique_lock<std::mutex> lock (wrapper.processMutex, std::defer_lock);
++
++    if (wrapper.offline)
++    {
++        lock.lock();
++    }
++    else
++    {
++        // Never wait for a patch switch to finish - output silence instead.
++        (void) lock.try_lock();
++    }
++
 +    auto patch = lock.owns_lock() ? wrapper.current.get() : nullptr;
 +
 +    if (patch == nullptr || ! patch->active || ! wrapper.hostActive || numFrames > patch->audioRouting.maxFrames)
@@ -1786,10 +1818,27 @@ index 0000000..985c9ce
 +        std::strncpy (info.name, bus.name.c_str(), AAP_MAX_BUS_NAME_CHARS - 1);
 +        info.channel_count = static_cast<int32_t> (bus.channelCount);
 +        std::strncpy (info.layout, bus.layout.c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
-+        info.enabled = true;
++        info.flags = index == 0 ? 0 : (AAP_BUS_FLAG_OPTIONAL | AAP_BUS_FLAG_ENABLED_BY_DEFAULT);
++        info.enabled = bus.enabled;
 +        return info;
 +    },
-+    nullptr // the layout is the patch's own one
++    [] (aap_buses_extension_t*, AndroidAudioPlugin* plugin, uint32_t busID, bool enabled) -> bool
++    {
++        return getWrapper (plugin).setBusEnabled (busID, enabled);
++    },
++    nullptr, // the layout is the patch's own one
++    nullptr
++};
++
++static aap_offline_rendering_extension_t offlineRenderingExtension
++{
++    nullptr,
++    [] (aap_offline_rendering_extension_t*, AndroidAudioPlugin* plugin, aap_offline_rendering_mode_t mode) -> aap_offline_rendering_result_t
++    {
++        getWrapper (plugin).offline = mode == AAP_OFFLINE_RENDERING_MODE_OFFLINE;
++        return AAP_OFFLINE_RENDERING_RESULT_OK;
++    },
++    [] (aap_offline_rendering_extension_t*, AndroidAudioPlugin*) -> bool { return false; }
 +};
 +
 +void* aapGetExtension (AndroidAudioPlugin*, const char* uri)
@@ -1799,6 +1848,9 @@ index 0000000..985c9ce
 +
 +    if (std::strcmp (uri, AAP_BUSES_EXTENSION_URI) == 0)
 +        return std::addressof (busesExtension);
++
++    if (std::strcmp (uri, AAP_OFFLINE_RENDERING_EXTENSION_URI) == 0)
++        return std::addressof (offlineRenderingExtension);
 +
 +    if (std::strcmp (uri, AAP_STATE_EXTENSION_URI) == 0)
 +        return std::addressof (stateExtension);
